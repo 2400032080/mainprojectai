@@ -69,7 +69,10 @@ logger = logging.getLogger("learnmate")
 # ==================================================
 
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE_PATH = BASE_DIR / "learnmate_users.db"
+DATABASE_PATH = Path(
+    os.getenv("DATABASE_PATH", str(BASE_DIR / "learnmate_users.db"))
+)
+DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 

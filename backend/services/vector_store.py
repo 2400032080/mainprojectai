@@ -1,5 +1,6 @@
 
 import math
+import os
 import re
 from pathlib import Path
 
@@ -9,7 +10,10 @@ import chromadb
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-DB_PATH = BASE_DIR / "chroma_db"
+DB_PATH = Path(
+    os.getenv("CHROMA_DB_PATH", str(BASE_DIR / "chroma_db"))
+)
+DB_PATH.mkdir(parents=True, exist_ok=True)
 
 COLLECTION_NAME = "learnmate_documents"
 DOCUMENT_ID_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
