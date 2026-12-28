@@ -1,0 +1,1390 @@
+
+import os
+import re
+import json
+import sqlite3
+import logging
+
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+from time import perf_counter
+
+import bcrypt
+import jwt
+import pymupdf
+
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    HTTPException,
+    Depends,
+    Request,
+    Response,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, Field, model_validator
+
+from services.text_processor import chunk_text
+from services.embedding_service import generate_embeddings
+from services.vector_store import (
+    store_chunks,
+    search_chunks,
+    get_document_chunks,
+)
+from services.gemini_service import (
+    generate_answer,
+    generate_quiz,
+)
+
+
+# --------------------------------------------------
+# Logging
+# --------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE_PATH = BASE_DIR / "learnmate_users.db"
+
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRY_MINUTES = 60
+
+AUTH_COOKIE_NAME = "learnmate_session"
+
+COOKIE_SECURE = (
+    os.getenv("COOKIE_SECURE", "false").strip().lower() == "true"
+)
+
+COOKIE_SAMESITE = os.getenv(
+    "COOKIE_SAMESITE",
+    "lax",
+).strip().lower()
+
+if COOKIE_SAMESITE not in {"lax", "strict", "none"}:
+    raise RuntimeError(
+        "COOKIE_SAMESITE must be 'lax', 'strict', or 'none'"
+    )
+
+if COOKIE_SAMESITE == "none" and not COOKIE_SECURE:
+    raise RuntimeError(
+        "COOKIE_SECURE=true is required when COOKIE_SAMESITE=none"
+    )
+
+FRONTEND_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
+
+TRUSTED_ORIGINS = set(FRONTEND_ORIGINS) | {
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+}
+
+security = HTTPBearer(auto_error=False)
+
+
+# --------------------------------------------------
+# Database
+# --------------------------------------------------
+
+def get_db():
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_database():
+    connection = get_db()
+
+    try:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash BLOB NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS planner_settings (
+                user_id INTEGER PRIMARY KEY,
+                goal INTEGER NOT NULL DEFAULT 3,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS planner_tasks (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS quiz_sessions (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                document_id TEXT NOT NULL,
+                questions_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                submitted_at TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                token_id TEXT PRIMARY KEY,
+                expires_at REAL NOT NULL
+            )
+        """)
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+
+initialize_database()
+
+
+# --------------------------------------------------
+# Authentication helpers
+# --------------------------------------------------
+
+def get_jwt_secret():
+    secret = os.getenv("JWT_SECRET_KEY")
+
+    if not secret or len(secret) < 32:
+        raise RuntimeError(
+            "JWT_SECRET_KEY is missing or too short. "
+            "Configure it in the backend .env file."
+        )
+
+    return secret
+
+
+def create_access_token(user_id: int):
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        minutes=JWT_EXPIRY_MINUTES
+    )
+
+    payload = {
+        "sub": str(user_id),
+        "jti": uuid4().hex,
+        "exp": expires_at,
+    }
+
+    return jwt.encode(
+        payload,
+        get_jwt_secret(),
+        algorithm=JWT_ALGORITHM,
+    )
+
+
+def require_trusted_origin(request: Request):
+    origin = request.headers.get("origin")
+
+    if origin not in TRUSTED_ORIGINS:
+        raise HTTPException(
+            status_code=403,
+            detail="Request origin is not allowed",
+        )
+
+
+def get_current_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    bearer_token = credentials.credentials if credentials else None
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+
+    token = bearer_token or cookie_token
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+        )
+
+    if (
+        not bearer_token
+        and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+    ):
+        require_trusted_origin(request)
+
+    try:
+        payload = jwt.decode(
+            token,
+            get_jwt_secret(),
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["exp", "sub", "jti"]},
+        )
+
+        user_id = int(payload["sub"])
+        token_id = payload["jti"]
+
+        if (
+            user_id <= 0
+            or not isinstance(token_id, str)
+            or not token_id
+        ):
+            raise ValueError("Invalid token claims")
+
+    except (
+        jwt.InvalidTokenError,
+        KeyError,
+        ValueError,
+        TypeError,
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired authentication token",
+        )
+
+    connection = get_db()
+
+    try:
+        revoked = connection.execute(
+            "SELECT 1 FROM revoked_tokens WHERE token_id = ?",
+            (token_id,),
+        ).fetchone()
+
+        if revoked:
+            raise HTTPException(
+                status_code=401,
+                detail="Token has been revoked. Please log in again.",
+            )
+
+        user = connection.execute(
+            "SELECT id, name, email FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+
+    finally:
+        connection.close()
+
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="User account not found",
+        )
+
+    return dict(user)
+
+
+def set_auth_cookie(response: Response, token: str):
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=JWT_EXPIRY_MINUTES * 60,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite=COOKIE_SAMESITE,
+        path="/",
+    )
+
+
+def revoke_token(token: str):
+    try:
+        payload = jwt.decode(
+            token,
+            get_jwt_secret(),
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["exp", "sub", "jti"]},
+        )
+
+        token_id = payload["jti"]
+        expires_at = float(payload["exp"])
+
+    except (
+        jwt.InvalidTokenError,
+        KeyError,
+        ValueError,
+        TypeError,
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired authentication token",
+        )
+
+    connection = get_db()
+
+    try:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO revoked_tokens (token_id, expires_at)
+            VALUES (?, ?)
+            """,
+            (token_id, expires_at),
+        )
+
+        connection.execute(
+            "DELETE FROM revoked_tokens WHERE expires_at <= ?",
+            (datetime.now(timezone.utc).timestamp(),),
+        )
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+
+# --------------------------------------------------
+# Request models
+# --------------------------------------------------
+
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=72)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=72)
+
+
+class QuestionRequest(BaseModel):
+    document_id: str
+    question: str = Field(min_length=2, max_length=2000)
+
+
+class QuizRequest(BaseModel):
+    document_id: str
+    total_questions: int = Field(ge=3, le=30)
+    pdf_questions: int = Field(ge=0, le=30)
+    difficulty: str
+
+    @model_validator(mode="after")
+    def validate_quiz_settings(self):
+        if self.pdf_questions > self.total_questions:
+            raise ValueError(
+                "PDF question count cannot exceed total questions"
+            )
+
+        if self.difficulty not in ("easy", "medium", "hard"):
+            raise ValueError(
+                "Difficulty must be easy, medium, or hard"
+            )
+
+        return self
+
+
+class QuizSubmitRequest(BaseModel):
+    quiz_id: str = Field(min_length=32, max_length=32)
+    answers: dict[int, int]
+
+    @model_validator(mode="after")
+    def validate_answers(self):
+        if not self.answers or len(self.answers) > 30:
+            raise ValueError("Invalid number of submitted answers")
+
+        for question_id, answer_index in self.answers.items():
+            if question_id < 1:
+                raise ValueError("Invalid question ID")
+
+            if answer_index not in (0, 1, 2, 3):
+                raise ValueError("Invalid answer selection")
+
+        return self
+
+
+class PlannerTaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    day: int = Field(ge=0, le=6)
+
+
+class PlannerGoalUpdate(BaseModel):
+    goal: int = Field(ge=1, le=12)
+
+
+class PlannerTaskUpdate(BaseModel):
+    done: bool
+
+
+# --------------------------------------------------
+# FastAPI application
+# --------------------------------------------------
+
+app = FastAPI(
+    title="LearnMate AI",
+    description="AI-Powered Personal Learning Assistant",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_credentials=True,
+    allow_methods=[
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS",
+    ],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-CSRF-Token",
+    ],
+)
+
+
+# --------------------------------------------------
+# API Rate Limiting
+# --------------------------------------------------
+
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=[],
+)
+
+app.state.limiter = limiter
+
+app.add_exception_handler(
+    RateLimitExceeded,
+    _rate_limit_exceeded_handler,
+)
+
+
+# --------------------------------------------------
+# General routes
+# --------------------------------------------------
+
+@app.get("/")
+def home():
+    return {
+        "message": "Welcome to LearnMate AI!",
+        "status": "Backend is running",
+    }
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+# --------------------------------------------------
+# Authentication routes
+# --------------------------------------------------
+
+@app.post("/auth/register", status_code=201)
+@limiter.limit("3/minute")
+def register(
+    request: Request,
+    payload: RegisterRequest,
+    _: None = Depends(require_trusted_origin),
+):
+    name = payload.name.strip()
+    email = payload.email.strip().lower()
+    password = payload.password
+
+    if len(name) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid name",
+        )
+
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid email address",
+        )
+
+    if len(password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400,
+            detail="Password is too long",
+        )
+
+    password_hash = bcrypt.hashpw(
+        password.encode("utf-8"),
+        bcrypt.gensalt(),
+    )
+
+    connection = get_db()
+
+    try:
+        connection.execute(
+            """
+            INSERT INTO users (name, email, password_hash, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                name,
+                email,
+                password_hash,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+        connection.commit()
+
+        user = connection.execute(
+            "SELECT id, name, email FROM users WHERE email = ?",
+            (email,),
+        ).fetchone()
+
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists",
+        )
+
+    finally:
+        connection.close()
+
+    return {
+        "message": "Account created successfully",
+        "user": dict(user),
+    }
+
+
+@app.post("/auth/login")
+@limiter.limit("5/minute")
+def login(
+    request: Request,
+    payload: LoginRequest,
+    response: Response,
+    _: None = Depends(require_trusted_origin),
+):
+    email = payload.email.strip().lower()
+
+    connection = get_db()
+
+    try:
+        user = connection.execute(
+            "SELECT * FROM users WHERE email = ?",
+            (email,),
+        ).fetchone()
+
+    finally:
+        connection.close()
+
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password",
+        )
+
+    try:
+        password_valid = bcrypt.checkpw(
+            payload.password.encode("utf-8"),
+            user["password_hash"],
+        )
+
+    except ValueError:
+        password_valid = False
+
+    if not password_valid:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password",
+        )
+
+    token = create_access_token(user["id"])
+    set_auth_cookie(response, token)
+
+    return {
+        "message": "Login successful",
+        "user": {
+            "id": user["id"],
+            "name": user["name"],
+            "email": user["email"],
+        },
+    }
+
+
+@app.get("/auth/me")
+def get_profile(
+    current_user: dict = Depends(get_current_user),
+):
+    return {"user": current_user}
+
+
+@app.post("/auth/logout")
+def logout(
+    request: Request,
+    response: Response,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    current_user: dict = Depends(get_current_user),
+):
+    token = (
+        credentials.credentials
+        if credentials
+        else request.cookies.get(AUTH_COOKIE_NAME)
+    )
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+        )
+
+    revoke_token(token)
+
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        secure=COOKIE_SECURE,
+        httponly=True,
+        samesite=COOKIE_SAMESITE,
+    )
+
+    return {"message": "Logout successful"}
+
+
+# --------------------------------------------------
+# PDF upload
+# --------------------------------------------------
+
+@app.post("/upload-pdf")
+async def upload_pdf(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
+    MAX_FILE_SIZE = 10 * 1024 * 1024
+    CHUNK_SIZE = 1024 * 1024
+
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF files are allowed",
+        )
+
+    content = bytearray()
+
+    try:
+        while True:
+            chunk = await file.read(CHUNK_SIZE)
+
+            if not chunk:
+                break
+
+            if len(content) + len(chunk) > MAX_FILE_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail="PDF size must be below 10 MB",
+                )
+
+            content.extend(chunk)
+
+        if not content.startswith(b"%PDF-"):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid PDF file",
+            )
+
+        document = None
+
+        try:
+            document = pymupdf.open(
+                stream=bytes(content),
+                filetype="pdf",
+            )
+
+            total_pages = document.page_count
+
+            if total_pages == 0 or total_pages > 100:
+                raise HTTPException(
+                    status_code=400,
+                    detail="PDF must contain between 1 and 100 pages",
+                )
+
+            extracted_text = ""
+
+            for page in document:
+                extracted_text += page.get_text() + "\n"
+
+            document.close()
+            document = None
+
+            if not extracted_text.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="No readable text found in PDF",
+                )
+
+            chunks = chunk_text(extracted_text)
+
+            if not chunks:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unable to create document chunks",
+                )
+
+            embeddings = generate_embeddings(chunks)
+            document_id = uuid4().hex
+
+            store_chunks(
+                chunks=chunks,
+                embeddings=embeddings,
+                source_filename=file.filename,
+                document_id=document_id,
+                user_id=current_user["id"],
+            )
+
+            return {
+                "message": "PDF uploaded and stored successfully",
+                "document_id": document_id,
+                "filename": file.filename,
+                "total_pages": total_pages,
+                "total_chunks": len(chunks),
+                "embeddings_generated": len(embeddings),
+                "vector_dimensions": len(embeddings[0]),
+            }
+
+        finally:
+            if document is not None:
+                document.close()
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("An internal processing error occurred")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to process and store PDF",
+        )
+
+    finally:
+        await file.close()
+
+
+# --------------------------------------------------
+# AI question answering
+# --------------------------------------------------
+
+@app.post("/ask")
+@limiter.limit("20/minute")
+def ask_question(
+    request: Request,
+    payload: QuestionRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    total_start = perf_counter()
+
+    try:
+        logger.info("[ASK] Request received")
+
+        start = perf_counter()
+        logger.info("[1] Generating question embedding...")
+
+        question_embedding = generate_embeddings(
+            [payload.question]
+        )[0]
+
+        logger.info(
+            f"[1] Completed: {perf_counter() - start:.2f}s"
+        )
+
+        start = perf_counter()
+        logger.info("[2] Searching ChromaDB with ownership filter...")
+
+        matches = search_chunks(
+            query_embedding=question_embedding,
+            n_results=3,
+            document_id=payload.document_id,
+            user_id=current_user["id"],
+        )
+
+        logger.info(
+            f"[2] Retrieved {len(matches)} chunks "
+            f"in {perf_counter() - start:.2f}s"
+        )
+
+        if not matches:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found or you do not have access to it",
+            )
+
+        context = "\n\n".join(
+            [
+                f"Source: {item['metadata']['source']}\n"
+                f"Content: {item['text']}"
+                for item in matches
+            ]
+        )
+
+        start = perf_counter()
+        logger.info("[3] Sending request to Gemini...")
+
+        answer = generate_answer(
+            question=payload.question,
+            context=context,
+        )
+
+        logger.info(
+            f"[3] Gemini completed: {perf_counter() - start:.2f}s"
+        )
+
+        logger.info(
+            f"[SUCCESS] Total: {perf_counter() - total_start:.2f}s"
+        )
+
+        return {
+            "question": payload.question,
+            "answer": answer,
+            "document_id": payload.document_id,
+            "sources": [
+                {
+                    "filename": item["metadata"]["source"],
+                    "chunk_number": item["metadata"]["chunk_index"] + 1,
+                    "distance": item["distance"],
+                }
+                for item in matches
+            ],
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("An internal processing error occurred")
+
+        raise HTTPException(
+            status_code=502,
+            detail="AI answer generation failed",
+        )
+
+
+# --------------------------------------------------
+# AI Quiz Generator
+# --------------------------------------------------
+
+@app.post("/generate-quiz")
+@limiter.limit("5/minute")
+def create_quiz(
+    request: Request,
+    payload: QuizRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    total_start = perf_counter()
+
+    try:
+        logger.info("[QUIZ] Generation request received")
+
+        chunks = get_document_chunks(
+            document_id=payload.document_id,
+            user_id=current_user["id"],
+        )
+
+        if not chunks:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found or you do not have access to it",
+            )
+
+        context = "\n\n".join(
+            [
+                f"Page/Chunk {item['metadata']['chunk_index'] + 1}:\n"
+                f"{item['text']}"
+                for item in chunks
+            ]
+        )
+
+        context = context[:40000]
+
+        logger.info(
+            f"[QUIZ] Retrieved {len(chunks)} chunks"
+        )
+
+        logger.info(
+            f"[QUIZ] Requested {payload.total_questions} questions "
+            f"({payload.pdf_questions} PDF, "
+            f"{payload.total_questions - payload.pdf_questions} extra)"
+        )
+
+        questions = generate_quiz(
+            context=context,
+            total_questions=payload.total_questions,
+            pdf_questions=payload.pdf_questions,
+            difficulty=payload.difficulty,
+        )
+
+        if not questions or len(questions) != payload.total_questions:
+            raise RuntimeError(
+                "Quiz generation returned an invalid question count"
+            )
+
+        quiz_id = uuid4().hex
+
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(hours=2)
+
+        stored_questions = [
+            {
+                "id": index + 1,
+                "question": item["question"],
+                "options": item["options"],
+                "answer_index": item["answer_index"],
+                "explanation": item["explanation"],
+                "category": item["category"],
+            }
+            for index, item in enumerate(questions)
+        ]
+
+        connection = get_db()
+
+        try:
+            connection.execute(
+                """
+                INSERT INTO quiz_sessions (
+                    id,
+                    user_id,
+                    document_id,
+                    questions_json,
+                    created_at,
+                    expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    quiz_id,
+                    current_user["id"],
+                    payload.document_id,
+                    json.dumps(stored_questions),
+                    now.isoformat(),
+                    expires_at.isoformat(),
+                ),
+            )
+
+            connection.commit()
+
+        finally:
+            connection.close()
+
+        logger.info(
+            f"[QUIZ] Generated {len(questions)} questions "
+            f"in {perf_counter() - total_start:.2f}s"
+        )
+
+        return {
+            "quiz_id": quiz_id,
+            "document_id": payload.document_id,
+            "total_questions": len(questions),
+            "pdf_questions": payload.pdf_questions,
+            "extra_questions": (
+                payload.total_questions - payload.pdf_questions
+            ),
+            "difficulty": payload.difficulty,
+            "questions": [
+                {
+                    "id": item["id"],
+                    "question": item["question"],
+                    "options": item["options"],
+                    "category": item["category"],
+                }
+                for item in stored_questions
+            ],
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("An internal processing error occurred")
+
+        raise HTTPException(
+            status_code=502,
+            detail="AI quiz generation failed. Please try again.",
+        )
+
+
+# --------------------------------------------------
+# Quiz submission
+# --------------------------------------------------
+
+@app.post("/submit-quiz")
+@limiter.limit("10/minute")
+def submit_quiz(
+    request: Request,
+    payload: QuizSubmitRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    connection = get_db()
+
+    try:
+        session = connection.execute(
+            """
+            SELECT *
+            FROM quiz_sessions
+            WHERE id = ? AND user_id = ?
+            """,
+            (
+                payload.quiz_id,
+                current_user["id"],
+            ),
+        ).fetchone()
+
+        if session is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Quiz not found",
+            )
+
+        if session["submitted_at"] is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This quiz has already been submitted",
+            )
+
+        expires_at = datetime.fromisoformat(
+            session["expires_at"]
+        )
+
+        if datetime.now(timezone.utc) >= expires_at:
+            raise HTTPException(
+                status_code=410,
+                detail="This quiz has expired. Please generate a new quiz.",
+            )
+
+        questions = json.loads(session["questions_json"])
+
+        expected_ids = {
+            item["id"] for item in questions
+        }
+
+        submitted_ids = set(payload.answers.keys())
+
+        if submitted_ids != expected_ids:
+            raise HTTPException(
+                status_code=422,
+                detail="Please submit an answer for every question",
+            )
+
+        score = 0
+        results = []
+
+        for question in questions:
+            question_id = question["id"]
+
+            selected_index = payload.answers[question_id]
+            answer_index = question["answer_index"]
+
+            is_correct = selected_index == answer_index
+
+            if is_correct:
+                score += 1
+
+            results.append({
+                "id": question_id,
+                "question": question["question"],
+                "options": question["options"],
+                "selected_index": selected_index,
+                "answer_index": answer_index,
+                "correct": is_correct,
+                "explanation": question["explanation"],
+                "category": question["category"],
+            })
+
+        total_questions = len(questions)
+
+        percentage = round(
+            (score / total_questions) * 100,
+            1,
+        )
+
+        submitted_at = datetime.now(timezone.utc).isoformat()
+
+        update = connection.execute(
+            """
+            UPDATE quiz_sessions
+            SET submitted_at = ?
+            WHERE id = ?
+              AND user_id = ?
+              AND submitted_at IS NULL
+            """,
+            (
+                submitted_at,
+                payload.quiz_id,
+                current_user["id"],
+            ),
+        )
+
+        if update.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="This quiz has already been submitted",
+            )
+
+        connection.commit()
+
+        return {
+            "quiz_id": payload.quiz_id,
+            "score": score,
+            "total_questions": total_questions,
+            "percentage": percentage,
+            "questions": results,
+        }
+
+    finally:
+        connection.close()
+
+
+# --------------------------------------------------
+# Study Planner
+# --------------------------------------------------
+
+@app.get("/planner")
+def get_planner(
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+    connection = get_db()
+
+    try:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO planner_settings (user_id, goal)
+            VALUES (?, 3)
+            """,
+            (user_id,),
+        )
+
+        connection.commit()
+
+        settings = connection.execute(
+            """
+            SELECT goal
+            FROM planner_settings
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+
+        task_rows = connection.execute(
+            """
+            SELECT id, title, day, done, created_at
+            FROM planner_tasks
+            WHERE user_id = ?
+            ORDER BY created_at ASC
+            """,
+            (user_id,),
+        ).fetchall()
+
+        tasks = [
+            {
+                "id": task["id"],
+                "title": task["title"],
+                "day": task["day"],
+                "done": bool(task["done"]),
+                "created_at": task["created_at"],
+            }
+            for task in task_rows
+        ]
+
+        return {
+            "goal": settings["goal"],
+            "tasks": tasks,
+        }
+
+    finally:
+        connection.close()
+
+
+@app.put("/planner/goal")
+def update_planner_goal(
+    request: PlannerGoalUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+    connection = get_db()
+
+    try:
+        connection.execute(
+            """
+            INSERT INTO planner_settings (user_id, goal)
+            VALUES (?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET goal = excluded.goal
+            """,
+            (user_id, request.goal),
+        )
+
+        connection.commit()
+
+        return {
+            "message": "Daily study goal updated successfully",
+            "goal": request.goal,
+        }
+
+    finally:
+        connection.close()
+
+
+@app.post("/planner/tasks", status_code=201)
+def create_planner_task(
+    request: PlannerTaskCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+    title = request.title.strip()
+
+    if not title:
+        raise HTTPException(
+            status_code=400,
+            detail="Task title cannot be empty",
+        )
+
+    task_id = uuid4().hex
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    connection = get_db()
+
+    try:
+        connection.execute(
+            """
+            INSERT INTO planner_tasks
+            (id, user_id, title, day, done, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                user_id,
+                title,
+                request.day,
+                0,
+                created_at,
+            ),
+        )
+
+        connection.commit()
+
+        return {
+            "message": "Study task created successfully",
+            "task": {
+                "id": task_id,
+                "title": title,
+                "day": request.day,
+                "done": False,
+                "created_at": created_at,
+            },
+        }
+
+    finally:
+        connection.close()
+
+
+@app.patch("/planner/tasks/{task_id}")
+def update_planner_task(
+    task_id: str,
+    request: PlannerTaskUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+    connection = get_db()
+
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE planner_tasks
+            SET done = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (
+                int(request.done),
+                task_id,
+                user_id,
+            ),
+        )
+
+        connection.commit()
+
+        if cursor.rowcount == 0:
+            raise HTTPException(
+                status_code=404,
+                detail="Task not found or you do not have access to it",
+            )
+
+        task = connection.execute(
+            """
+            SELECT id, title, day, done, created_at
+            FROM planner_tasks
+            WHERE id = ? AND user_id = ?
+            """,
+            (task_id, user_id),
+        ).fetchone()
+
+        return {
+            "message": "Study task updated successfully",
+            "task": {
+                "id": task["id"],
+                "title": task["title"],
+                "day": task["day"],
+                "done": bool(task["done"]),
+                "created_at": task["created_at"],
+            },
+        }
+
+    finally:
+        connection.close()
+
+
+@app.delete("/planner/tasks/{task_id}")
+def delete_planner_task(
+    task_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+    connection = get_db()
+
+    try:
+        cursor = connection.execute(
+            """
+            DELETE FROM planner_tasks
+            WHERE id = ? AND user_id = ?
+            """,
+            (task_id, user_id),
+        )
+
+        connection.commit()
+
+        if cursor.rowcount == 0:
+            raise HTTPException(
+                status_code=404,
+                detail="Task not found or you do not have access to it",
+            )
+
+        return {
+            "message": "Study task deleted successfully",
+            "task_id": task_id,
+        }
+
+    finally:
+        connection.close()
