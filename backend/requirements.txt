@@ -139,3 +139,5 @@ yarl==1.25.1
 slowapi==0.1.9
 
 pgvector==0.5.1
+
+redis==8.2.1
