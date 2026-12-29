@@ -9,6 +9,10 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from time import perf_counter
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import bcrypt
 import jwt
 import pymupdf
@@ -39,9 +43,12 @@ from pydantic import (
 )
 
 from services.text_processor import chunk_text
-from services.embedding_service import generate_embeddings
+from services.embedding_service import (
+    generate_embeddings,
+    generate_embedding_batches,
+)
 from services.vector_store import (
-    store_chunks,
+    store_embedding_batches,
     search_chunks,
     get_document_chunks,
     check_vector_store,
@@ -50,6 +57,7 @@ from services.gemini_service import (
     generate_answer,
     generate_quiz,
 )
+
 
 
 # ==================================================
@@ -897,6 +905,7 @@ def logout(
 # PDF UPLOAD
 # ==================================================
 
+
 @app.post("/upload-pdf")
 @limiter.limit("5/minute")
 async def upload_pdf(
@@ -911,6 +920,7 @@ async def upload_pdf(
         )
 
     safe_filename = file.filename.replace("\\", "/").split("/")[-1]
+
     safe_filename = "".join(
         char for char in safe_filename
         if ord(char) >= 32 and char not in '<>:"|?*'
@@ -927,10 +937,10 @@ async def upload_pdf(
         )
 
     content = bytearray()
-
     document = None
 
     try:
+        # Read uploaded PDF in bounded chunks.
         while True:
             chunk = await file.read(UPLOAD_CHUNK_SIZE)
 
@@ -964,6 +974,7 @@ async def upload_pdf(
                 detail="PDF must contain between 1 and 100 pages",
             )
 
+        # Extract text with size validation.
         extracted_parts = []
         extracted_size = 0
 
@@ -991,6 +1002,7 @@ async def upload_pdf(
                 detail="No readable text found in PDF",
             )
 
+        # Generate document chunks.
         chunks = chunk_text(extracted_text)
 
         if not chunks:
@@ -1005,19 +1017,14 @@ async def upload_pdf(
                 detail="PDF produced too many document chunks",
             )
 
-        embeddings = generate_embeddings(chunks)
-
-        if not embeddings or len(embeddings) != len(chunks):
-            raise RuntimeError("Invalid embedding result")
-
-        if not embeddings[0]:
-            raise RuntimeError("Empty embedding result")
-
+        # Generate and store embeddings incrementally.
         document_id = uuid4().hex
 
-        store_chunks(
+        embedding_batches = generate_embedding_batches(chunks)
+
+        store_embedding_batches(
             chunks=chunks,
-            embeddings=embeddings,
+            embedding_batches=embedding_batches,
             source_filename=safe_filename,
             document_id=document_id,
             user_id=current_user["id"],
@@ -1029,8 +1036,8 @@ async def upload_pdf(
             "filename": safe_filename,
             "total_pages": total_pages,
             "total_chunks": len(chunks),
-            "embeddings_generated": len(embeddings),
-            "vector_dimensions": len(embeddings[0]),
+            "embeddings_generated": len(chunks),
+            "vector_dimensions": 384,
         }
 
     except HTTPException:

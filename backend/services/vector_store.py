@@ -7,6 +7,8 @@ from services.database import get_db
 
 
 DOCUMENT_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
+MAX_DOCUMENT_CHUNKS = 5000
+STORAGE_BATCH_SIZE = 16
 
 
 def validate_embedding(embedding):
@@ -39,6 +41,25 @@ def validate_user_id(user_id):
         raise ValueError("Invalid user ID")
 
 
+def _validate_storage_inputs(chunks, source_filename, document_id, user_id):
+    validate_document_id(document_id)
+    validate_user_id(user_id)
+
+    if not isinstance(source_filename, str) or not source_filename.strip():
+        raise ValueError("Invalid source filename")
+
+    if len(chunks) > MAX_DOCUMENT_CHUNKS:
+        raise ValueError("Too many chunks")
+
+    source_filename = source_filename.strip()[:180]
+
+    for chunk in chunks:
+        if not isinstance(chunk, str) or not chunk.strip():
+            raise ValueError("Invalid chunk content")
+
+    return source_filename
+
+
 def store_chunks(
     chunks,
     embeddings,
@@ -46,28 +67,18 @@ def store_chunks(
     document_id,
     user_id,
 ):
-    validate_document_id(document_id)
-    validate_user_id(user_id)
-
     if len(chunks) != len(embeddings):
         raise ValueError("Chunks and embeddings count mismatch")
 
-    if len(chunks) > 5000:
-        raise ValueError("Too many chunks")
-
-    if not isinstance(source_filename, str) or not source_filename.strip():
-        raise ValueError("Invalid source filename")
-
-    source_filename = source_filename.strip()[:180]
+    source_filename = _validate_storage_inputs(
+        chunks, source_filename, document_id, user_id
+    )
 
     connection = get_db()
 
     try:
         with connection.cursor() as cursor:
             for index, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
-                if not isinstance(chunk, str) or not chunk.strip():
-                    raise ValueError("Invalid chunk content")
-
                 vector = validate_embedding(embedding)
 
                 cursor.execute(
@@ -87,6 +98,70 @@ def store_chunks(
                         Vector(vector),
                     ),
                 )
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def store_embedding_batches(
+    chunks,
+    embedding_batches,
+    source_filename,
+    document_id,
+    user_id,
+):
+    source_filename = _validate_storage_inputs(
+        chunks, source_filename, document_id, user_id
+    )
+
+    connection = get_db()
+    expected_start = 0
+
+    try:
+        with connection.cursor() as cursor:
+            for start, embeddings in embedding_batches:
+                if start != expected_start:
+                    raise ValueError("Unexpected embedding batch position")
+
+                if not embeddings or len(embeddings) > STORAGE_BATCH_SIZE:
+                    raise ValueError("Invalid embedding batch size")
+
+                end = start + len(embeddings)
+
+                if end > len(chunks):
+                    raise ValueError("Embedding batch exceeds chunk count")
+
+                for index in range(start, end):
+                    vector = validate_embedding(embeddings[index - start])
+
+                    cursor.execute(
+                        """
+                        INSERT INTO document_chunks
+                        (id, document_id, user_id, source, chunk_index, content, embedding)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (
+                            f"{document_id}_{index}",
+                            document_id,
+                            user_id,
+                            source_filename,
+                            index,
+                            chunks[index],
+                            Vector(vector),
+                        ),
+                    )
+
+                expected_start = end
+
+        if expected_start != len(chunks):
+            raise ValueError("Not all document chunks received embeddings")
 
         connection.commit()
 

@@ -43,3 +43,6 @@ backend/fix_postgres.py
 backend/inspect_chroma.py
 backend/inspect_owners.py
 backend/migrate_to_neon.py
+
+# Local ONNX testing environment
+onnx-test/
