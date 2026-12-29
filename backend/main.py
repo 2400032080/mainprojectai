@@ -1,8 +1,8 @@
-
+﻿
 import os
+import psycopg
 import re
 import json
-import sqlite3
 import logging
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -171,97 +171,14 @@ DUMMY_PASSWORD_HASH = bcrypt.hashpw(
 # DATABASE
 # ==================================================
 
-def get_db():
-    connection = sqlite3.connect(
-        DATABASE_PATH,
-        timeout=15,
-    )
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / '.env')
 
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 15000")
-
-    return connection
-
-
-def initialize_database():
-    connection = get_db()
-
-    try:
-        connection.execute("PRAGMA journal_mode = WAL")
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                password_hash BLOB NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS planner_settings (
-                user_id INTEGER PRIMARY KEY,
-                goal INTEGER NOT NULL DEFAULT 3,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-        """)
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS planner_tasks (
-                id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                day INTEGER NOT NULL,
-                done INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-        """)
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS quiz_sessions (
-                id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                document_id TEXT NOT NULL,
-                questions_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                submitted_at TEXT,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-        """)
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS revoked_tokens (
-                token_id TEXT PRIMARY KEY,
-                expires_at REAL NOT NULL
-            )
-        """)
-
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_planner_tasks_user
-            ON planner_tasks(user_id)
-        """)
-
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_quiz_sessions_user
-            ON quiz_sessions(user_id)
-        """)
-
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expiry
-            ON revoked_tokens(expires_at)
-        """)
-
-        connection.commit()
-
-    finally:
-        connection.close()
-
+from services.database import get_db, initialize_database
 
 initialize_database()
+
+
 
 
 # ==================================================
@@ -373,7 +290,7 @@ def get_current_user(
             """
             SELECT 1
             FROM revoked_tokens
-            WHERE token_id = ?
+            WHERE token_id = %s
             """,
             (token_id,),
         ).fetchone()
@@ -388,7 +305,7 @@ def get_current_user(
             """
             SELECT id, name, email
             FROM users
-            WHERE id = ?
+            WHERE id = %s
             """,
             (user_id,),
         ).fetchone()
@@ -447,9 +364,10 @@ def revoke_token(token: str):
     try:
         connection.execute(
             """
-            INSERT OR IGNORE INTO revoked_tokens
+            INSERT INTO revoked_tokens
             (token_id, expires_at)
-            VALUES (?, ?)
+            VALUES (%s, %s)
+            ON CONFLICT (token_id) DO NOTHING
             """,
             (token_id, expires_at),
         )
@@ -457,7 +375,7 @@ def revoke_token(token: str):
         connection.execute(
             """
             DELETE FROM revoked_tokens
-            WHERE expires_at <= ?
+            WHERE expires_at <= %s
             """,
             (datetime.now(timezone.utc).timestamp(),),
         )
@@ -840,7 +758,7 @@ def register(
             """
             INSERT INTO users
             (name, email, password_hash, created_at)
-            VALUES (?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s)
             """,
             (
                 payload.name,
@@ -856,12 +774,12 @@ def register(
             """
             SELECT id, name, email
             FROM users
-            WHERE email = ?
+            WHERE email = %s
             """,
             (payload.email,),
         ).fetchone()
 
-    except sqlite3.IntegrityError:
+    except psycopg.errors.UniqueViolation:
         raise HTTPException(
             status_code=409,
             detail="An account with this email already exists",
@@ -891,7 +809,7 @@ def login(
             """
             SELECT *
             FROM users
-            WHERE email = ?
+            WHERE email = %s
             """,
             (payload.email,),
         ).fetchone()
@@ -1346,7 +1264,7 @@ def create_quiz(
                     created_at,
                     expires_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (
                     quiz_id,
@@ -1416,13 +1334,13 @@ def submit_quiz(
     try:
         # Acquire the SQLite write lock before reading the session.
         # This prevents two concurrent submissions from both succeeding.
-        connection.execute("BEGIN IMMEDIATE")
 
         session = connection.execute(
             """
             SELECT *
             FROM quiz_sessions
-            WHERE id = ? AND user_id = ?
+            WHERE id = %s AND user_id = %s
+            FOR UPDATE
             """,
             (
                 payload.quiz_id,
@@ -1507,9 +1425,9 @@ def submit_quiz(
         update = connection.execute(
             """
             UPDATE quiz_sessions
-            SET submitted_at = ?
-            WHERE id = ?
-              AND user_id = ?
+            SET submitted_at = %s
+            WHERE id = %s
+              AND user_id = %s
               AND submitted_at IS NULL
             """,
             (
@@ -1536,8 +1454,7 @@ def submit_quiz(
         }
 
     except Exception:
-        if connection.in_transaction:
-            connection.rollback()
+        connection.rollback()
         raise
 
     finally:
@@ -1560,8 +1477,9 @@ def get_planner(
     try:
         connection.execute(
             """
-            INSERT OR IGNORE INTO planner_settings (user_id, goal)
-            VALUES (?, 3)
+            INSERT INTO planner_settings (user_id, goal)
+            VALUES (%s, 3)
+            ON CONFLICT (user_id) DO NOTHING
             """,
             (user_id,),
         )
@@ -1572,7 +1490,7 @@ def get_planner(
             """
             SELECT goal
             FROM planner_settings
-            WHERE user_id = ?
+            WHERE user_id = %s
             """,
             (user_id,),
         ).fetchone()
@@ -1581,7 +1499,7 @@ def get_planner(
             """
             SELECT id, title, day, done, created_at
             FROM planner_tasks
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY created_at ASC
             """,
             (user_id,),
@@ -1619,7 +1537,7 @@ def update_planner_goal(
         connection.execute(
             """
             INSERT INTO planner_settings (user_id, goal)
-            VALUES (?, ?)
+            VALUES (%s, %s)
             ON CONFLICT(user_id)
             DO UPDATE SET goal = excluded.goal
             """,
@@ -1655,14 +1573,14 @@ def create_planner_task(
             """
             INSERT INTO planner_tasks
             (id, user_id, title, day, done, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
             (
                 task_id,
                 user_id,
                 payload.title,
                 payload.day,
-                0,
+                False,
                 created_at,
             ),
         )
@@ -1705,11 +1623,11 @@ def update_planner_task(
         cursor = connection.execute(
             """
             UPDATE planner_tasks
-            SET done = ?
-            WHERE id = ? AND user_id = ?
+            SET done = %s
+            WHERE id = %s AND user_id = %s
             """,
             (
-                int(payload.done),
+                payload.done,
                 task_id,
                 user_id,
             ),
@@ -1727,7 +1645,7 @@ def update_planner_task(
             """
             SELECT id, title, day, done, created_at
             FROM planner_tasks
-            WHERE id = ? AND user_id = ?
+            WHERE id = %s AND user_id = %s
             """,
             (task_id, user_id),
         ).fetchone()
@@ -1767,7 +1685,7 @@ def delete_planner_task(
         cursor = connection.execute(
             """
             DELETE FROM planner_tasks
-            WHERE id = ? AND user_id = ?
+            WHERE id = %s AND user_id = %s
             """,
             (task_id, user_id),
         )
@@ -1787,3 +1705,4 @@ def delete_planner_task(
 
     finally:
         connection.close()
+

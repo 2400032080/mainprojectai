@@ -34,3 +34,12 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Local migration backups and temporary scripts
+migration_backup/
+backend/*.sqlite-backup
+backend/convert_main.py
+backend/fix_postgres.py
+backend/inspect_chroma.py
+backend/inspect_owners.py
+backend/migrate_to_neon.py
